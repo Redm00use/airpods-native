@@ -742,6 +742,49 @@ class CallResume(unittest.TestCase):
             self.assertNotIn('play',[c.args[1] for c in apply.call_args_list], case)
 
 
+class BorrowedByNotification(unittest.TestCase):
+    def session(self):
+        s=m.Session.__new__(m.Session)
+        s.routing=Mock(peer=b'iphone', local=b'fedora', source=(b'fedora',2))
+        s.pair=Mock(return_value=(True,True)); s.blocked=Mock(return_value=False); s.ring=None
+        s.other_output_chosen=Mock(return_value=False); s.publish_hold=Mock()
+        s.airpods_sink=Mock(return_value={'index':9})
+        self.target=Mock(owner=':1.5'); self.target.name='org.mpris.MediaPlayer2.firefox'
+        s.bus=Mock(owner=Mock(return_value=':1.5'), prop=Mock(return_value='Paused'))
+        return s
+
+    def play(self, s, steps, rows=(), paused=False):
+        with patch.object(m,'nodes',return_value=list(rows)), patch.object(m,'player_track',return_value='t'), \
+             patch.object(m.media,'apply') as apply, patch.object(m.GLib,'timeout_add') as later:
+            for now, source in steps:
+                s.routing.source=source; s.return_borrowed(now)
+                if paused and source==(b'iphone',2) and s.borrowed and not s.borrowed['paused']:
+                    s.note_paused(self.target, now)
+        return apply, later
+
+    game=({'sink':9,'corked':False,'mute':False},)
+    short=[(10,(b'fedora',2)),(11,(b'iphone',2)),(12,(b'iphone',0)),(13,(b'iphone',0)),(15,(b'iphone',0))]
+
+    def test_short_sound_returns_live_stream_once(self):
+        s=self.session(); apply,later=self.play(s,self.short+[(16,(b'iphone',0))],self.game)
+        s.routing.command.assert_called_once_with(s.bus, True)
+        later.assert_called_once_with(500, s.restart_output); apply.assert_not_called()
+
+    def test_resumes_only_the_player_it_paused(self):
+        s=self.session(); apply,_=self.play(s,self.short,paused=True)
+        self.assertEqual([c.args[1] for c in apply.call_args_list],['play'])
+
+    def test_iphone_keeps_long_playback_calls_and_chosen_output(self):
+        long=[(10,(b'fedora',2)),(11,(b'iphone',2)),(40,(b'iphone',2)),(41,(b'iphone',0)),(45,(b'iphone',0))]
+        call=[(10,(b'fedora',2)),(11,(b'iphone',2)),(12,(b'iphone',1)),(13,(b'iphone',0)),(16,(b'iphone',0))]
+        idle=[(1,(b'fedora',2)),(30,(b'iphone',2)),(31,(b'iphone',0)),(35,(b'iphone',0))]
+        for name,steps,other in (('long',long,False),('call',call,False),('fedora was silent',idle,False),
+                                 ('other output',self.short,True)):
+            s=self.session(); s.other_output_chosen.return_value=other
+            self.play(s,steps,self.game)
+            s.routing.command.assert_not_called()
+
+
 class StalledPlayer(unittest.TestCase):
     def run_case(self, state='SUSPENDED', role='roleless', streams=1, player='Playing', pid=7):
         s=m.Session.__new__(m.Session)

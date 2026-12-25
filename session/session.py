@@ -472,6 +472,7 @@ class Session:
     def routing_event(self, fd, condition):
         try:
             event = self.routing.receive()
+            self.observe_borrow(time.monotonic())
             group = 'hosts' if event in ('two hosts', 'local only', 'unconfirmed hosts') else 'activity'
             if event and event != self.routing.last_events.get(group):
                 self.routing.last_events[group] = event
@@ -541,6 +542,7 @@ class Session:
         target = self.stalled_player()
         if target and target.owner in owners:
             media.apply(self.bus, 'pause', target.name, target.owner)
+            self.note_paused(target, time.monotonic())
             self.stall = None
             print('Paused player after another device took the AirPods', flush=True)
 
@@ -599,6 +601,71 @@ class Session:
         sink = self.airpods_sink()
         target = sink and self.airpods_player(sink)
         return (target, player_track(self.bus, target)) if target else None
+
+    # A notification or charging chime on another host borrows the AirPods for
+    # a moment. Longer playback there is the user's own choice and stays.
+    BORROW_S = 20
+    borrowed = None
+    ours_at = -10
+
+    def observe_borrow(self, now):
+        source = self.routing.source
+        if not source:
+            return
+        if source == (self.routing.local, 2):
+            self.ours_at = now
+        elif self.routing.peer and source == (self.routing.peer, 2):
+            if not self.borrowed and now-self.ours_at < 3:
+                self.borrowed = {'at': now, 'idle': None, 'paused': None, 'seen': True}
+            elif self.borrowed:
+                self.borrowed['seen'] = True
+
+    def note_paused(self, target, now):
+        if not self.borrowed and now-self.ours_at < 3:
+            self.borrowed = {'at': now, 'idle': None, 'paused': None, 'seen': False}
+        if self.borrowed:
+            self.borrowed['paused'] = target, player_track(self.bus, target)
+
+    def return_borrowed(self, now):
+        self.observe_borrow(now)
+        loan, source = self.borrowed, self.routing.source
+        if not loan or not source:
+            return
+        address, state = source
+        if (now-loan['at'] > self.BORROW_S or state == 1
+                or (loan['seen'] and source == (self.routing.local, 2))):
+            self.borrowed = None
+            return
+        if state != 0:
+            loan['idle'] = None
+            return
+        loan['idle'] = loan['idle'] or now
+        if now-loan['idle'] < .5:
+            return
+        self.borrowed = None  # one attempt only
+        if (self.ring or self.blocked() or self.pair() != (True, True)
+                or self.other_output_chosen()):
+            return
+        sink = self.airpods_sink()
+        live = bool(sink) and any(r.get('sink') == sink.get('index') and r.get('corked') is False
+                                  and r.get('mute') is False for r in nodes('sink-inputs'))
+        resume = None
+        if loan['paused']:
+            target, track = loan['paused']
+            if (self.bus.owner(target.name) == target.owner and player_track(self.bus, target) == track
+                    and self.bus.prop(target.owner, 'PlaybackStatus') == 'Paused'):
+                resume = target
+        if not live and not resume:
+            return
+        print('Short sound on another device ended: taking the AirPods back', flush=True)
+        self.claimed_at = now
+        self.routing.command(self.bus, True)
+        if resume:
+            self.resume_until = now+5
+            self.publish_hold()
+            media.apply(self.bus, 'play', resume.name, resume.owner)
+        # The pods confirm ownership within about 200 ms of the request.
+        GLib.timeout_add(500, self.restart_output)
 
     claimed_at = -5
     pinned = False
@@ -670,8 +737,10 @@ class Session:
         if selected:
             target, _ = selected
             media.apply(self.bus, 'pause', target.name, target.owner)
+            self.note_paused(target, time.monotonic())
         elif target := self.stalled_player():
             media.apply(self.bus, 'pause', target.name, target.owner)
+            self.note_paused(target, time.monotonic())
             print('Paused player after another device took the AirPods', flush=True)
         elif not self.quiet():
             return
@@ -1417,6 +1486,7 @@ class Session:
             self.call_watch(time.monotonic())
             self.watch_choice(time.monotonic())
             self.keep_local_call(time.monotonic())
+            self.return_borrowed(time.monotonic())
         except (GLib.Error, media.Guard, ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
             print('Call watch skipped', type(exc).__name__, flush=True)
         return True
