@@ -1,0 +1,113 @@
+#!/usr/bin/python3
+"""Maintain a GNOME panel button for one paired Bluetooth device."""
+import signal
+import time
+from pathlib import Path
+
+from gi.repository import Gio, GLib, GLibUnix
+
+ADDRESS = 'AA:BB:CC:DD:EE:FF'
+AUDIO_ADAPTER = '11:22:33:44:55:66'
+BLUEZ = 'org.bluez'
+DEVICE = 'org.bluez.Device1'
+BREDR = 'org.bluez.Bearer.BREDR1'
+UUID = 'top-panel-logo@jmpegi.github.com'
+SCHEMA_ID = 'org.gnome.shell.extensions.top-panel-logo'
+ICONS = {
+    'offline': '/usr/share/icons/Papirus/16x16/symbolic/status/audio-volume-muted-headphones-symbolic.svg',
+    'connecting': '/usr/share/icons/Adwaita/symbolic/status/bluetooth-acquiring-symbolic.svg',
+    'online': '/usr/share/icons/Adwaita/symbolic/devices/audio-headphones-symbolic.svg',
+}
+
+
+def property_value(proxy, name):
+    value = proxy.get_cached_property(name) if proxy else None
+    return value.unpack() if value is not None else None
+
+
+class AirPodsButton:
+    def __init__(self, manager, settings):
+        self.manager = manager
+        self.settings = settings
+        self.seeking = False
+        self.pending = None
+        self.next_attempt = 0
+        self.last_icon = None
+
+    def device(self):
+        for obj in self.manager.get_objects():
+            proxy = obj.get_interface(DEVICE)
+            if property_value(proxy, 'Address') != ADDRESS:
+                continue
+            adapter = self.manager.get_interface(property_value(proxy, 'Adapter'), 'org.bluez.Adapter1')
+            if property_value(adapter, 'Address') != AUDIO_ADAPTER:
+                continue
+            if property_value(proxy, 'Paired'):
+                bearer = obj.get_interface(BREDR)
+                connected = property_value(bearer, 'Connected')
+                if connected is None:
+                    connected = property_value(proxy, 'Connected')
+                return proxy, connected
+        return None, False
+
+    def click(self):
+        proxy, connected = self.device()
+        if connected:
+            self.seeking = False
+            if self.pending != 'Disconnect':
+                self.call(proxy, 'Disconnect')
+        else:
+            self.attempts = 0
+            self.seeking = True
+        self.tick()
+        return GLib.SOURCE_CONTINUE
+
+    def tick(self):
+        proxy, connected = self.device()
+        if connected:
+            self.seeking = False
+        if self.seeking and proxy and not self.pending and time.monotonic() >= self.next_attempt:
+            self.attempts += 1
+            self.call(proxy, 'Connect')
+        icon = ICONS['online' if connected else 'connecting' if self.seeking else 'offline']
+        if self.last_icon != icon:
+            self.settings.set_string('icon-path', icon)
+            self.last_icon = icon
+        return GLib.SOURCE_CONTINUE
+
+    def call(self, proxy, method):
+        self.pending = method
+        proxy.call(method, None, Gio.DBusCallFlags.NONE, 15000, None, self.finished, method)
+
+    def finished(self, proxy, result, method):
+        if self.pending != method:
+            return
+        try:
+            proxy.call_finish(result)
+        except GLib.Error as error:
+            if method == 'Disconnect':
+                print(f'Disconnect: {error.message}', flush=True)
+        self.pending = None
+        if method == 'Connect':
+            self.seeking = self.seeking and self.attempts < 3
+            self.next_attempt = time.monotonic() + 3 * 2 ** (self.attempts - 1)
+        self.tick()
+
+
+def main():
+    directory = Path.home() / '.local/share/gnome-shell/extensions' / UUID / 'schemas'
+    source = Gio.SettingsSchemaSource.new_from_directory(
+        str(directory), Gio.SettingsSchemaSource.get_default(), False)
+    settings = Gio.Settings.new_full(source.lookup(SCHEMA_ID, False), None, None)
+    manager = Gio.DBusObjectManagerClient.new_for_bus_sync(
+        Gio.BusType.SYSTEM, Gio.DBusObjectManagerClientFlags.DO_NOT_AUTO_START,
+        BLUEZ, '/', None, None, None)
+    button = AirPodsButton(manager, settings)
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, button.click)
+    GLib.timeout_add(750, button.tick)
+    button.tick()
+    GLib.MainLoop().run()
+
+
+if __name__ == '__main__':
+    main()
