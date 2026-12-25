@@ -254,7 +254,6 @@ fn control_socket(local_adapter:Option<bluer::Address>) -> std::io::Result<Socke
 pub struct Link {
     pub local: Option<bluer::Address>,
     pub device: Device,
-    pending: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>,
     socket: std::sync::Arc<SeqPacket>,
 }
 impl Link {
@@ -272,7 +271,6 @@ impl Link {
         let link = Self {
             local: local_adapter,
             device,
-            pending: Default::default(),
             socket: control_socket(local_adapter)?.connect(address).await?.into(),
         };
         // Scope-only local fence: no stock command is sent if the already
@@ -282,7 +280,7 @@ impl Link {
             .await
             .context("L2CAP channel not ready")??;
         link.send(HELLO).await?;
-        link.startup_interval().await?;
+        sleep(Duration::from_millis(300)).await;
         link.subscribe().await?;
         Ok(link)
     }
@@ -297,11 +295,8 @@ impl Link {
     }
 
     pub async fn subscribe(&self) -> Result<()> {
-        #[cfg(feature = "lab-combined-control")]
-        crate::session::diag_event("skip.subscribe.4d_h");
-        #[cfg(not(feature = "lab-combined-control"))]
         self.send(FEATURES).await?;
-        self.startup_interval().await?;
+        sleep(Duration::from_millis(300)).await;
         self.request_reports().await?;
         if cfg!(feature = "lab-combined-control") {
             crate::session::diag_event("skip.subscribe.29_f");
@@ -352,46 +347,9 @@ impl Link {
         self.socket.recv_mtu().ok().filter(|&mtu| mtu > 0)
     }
 
-    // Observe the startup response at read time, not when the application
-    // eventually handles it. Preserve datagram order across Link clones.
-    async fn startup_interval(&self) -> Result<()> {
-        let until = tokio::time::sleep(Duration::from_millis(300));
-        tokio::pin!(until);
-        if !cfg!(feature="lab-combined-control") { until.await; return Ok(()) }
-        let mut frame = [0u8; 4096];
-        loop {
-            if self.pending.lock().unwrap().len() >= 128 {
-                crate::session::diag_event("rx.prefetch.cap");
-                until.await;
-                break;
-            }
-            tokio::select! {
-                biased;
-                _ = &mut until => break,
-                result = self.receive_wire(&mut frame) => {
-                    let n = result?;
-                    self.pending.lock().unwrap().push_back(frame[..n].to_vec());
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub async fn receive(&self, buf: &mut [u8]) -> Result<usize> {
-        let packet = self.pending.lock().unwrap().pop_front();
-        if let Some(data) = packet {
-            ensure!(data.len() <= buf.len(), "Startup datagram too large");
-            buf[..data.len()].copy_from_slice(&data);
-            return Ok(data.len());
-        }
-        self.receive_wire(buf).await
-    }
-
-    async fn receive_wire(&self, buf: &mut [u8]) -> Result<usize> {
         let n = self.socket.recv(buf).await?;
         ensure!(n != 0, "Channel closed");
-        #[cfg(feature="lab-combined-control")]
-        crate::start_trace::inspect(&buf[..n], self.local.map(|a|a.0), crate::session::diag_event);
         Ok(n)
     }
 }

@@ -1,5 +1,4 @@
 #[cfg(feature="lab-combined-control")]
-mod start_trace;
 mod battery_provider;
 mod bluetooth;
 mod history;
