@@ -106,7 +106,7 @@ export class Tray {
         if(icon!==this.currentIcon){
             this.currentIcon=icon;
             this.badge.destroy_all_children();
-            this.badge.add_child(this.icon(icon,17,'system-status-icon'));
+            this.badge.add_child(this.icon(icon==='pods'?'audio-headphones-symbolic':icon,17,'system-status-icon'));
         }
         this.panel.accessible_name='Звук · '+(icon==='pods'?'AirPods Pro':icon==='video-display-symbolic'?'Монитор':desc||'Выход');
     }

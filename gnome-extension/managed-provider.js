@@ -42,7 +42,7 @@ export class ManagedProviderMenu{
         if(this.job&&(port!==this.job.port||!allowed|| mode!==null&&mode!==this.job.mode || !this.job.confirming&&
             (epoch!==this.job.epoch||target!==this.job.target||family!==this.job.family||!['off','confirmation-required'].includes(state))))this.cancel(false);
         if(this.port!==port||!allowed){
-            if(this.port&&['starting','managed'].includes(this.state))void this.stopPort(this.port);
+            if(this.port&&this.mode!=='interactive'&&['starting','managed'].includes(this.state))void this.stopPort(this.port);
             this.msg='';
         }
         Object.assign(this,{port,state,mode,epoch,target,allowed,family,stopReason:wire?.stop??null});this.view();
@@ -129,5 +129,7 @@ export class ManagedProviderMenu{
         if(explicit||j?.token)void this.stopPort(j?.port??this.port);
         if(explicit)this.msg='Запрос на остановку отправлен.';this.view();
     }
-    destroy(){this.dead=true;this.cancel(['starting','managed'].includes(this.state));}
+    // Locking the screen or toggling another extension also destroys this; only
+    // the Stop button may stop the everyday provider that does the switching.
+    destroy(){this.dead=true;this.cancel(this.mode!=='interactive'&&['starting','managed'].includes(this.state));}
 }

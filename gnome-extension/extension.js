@@ -531,6 +531,8 @@ const Indicator = GObject.registerClass(class Indicator extends QuickSettings.Sy
         this.tile.menu.addMenuItem(overflow);
         this.tile.menu.addSettingsAction('Параметры звука…', 'gnome-sound-panel.desktop');
         this.quickSettingsItems.push(this.tile);
+        // The panel button already offers the same menu.
+        this.tile.visible = false;
         const battery = new PairBatteryAlert();
         this.observer = new Observer(state => {
             this.micEpoch = state.connectedEpoch ?? null;
