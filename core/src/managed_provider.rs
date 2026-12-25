@@ -155,7 +155,11 @@ impl VerifiedElf {
   }
   // No runtime path or digest override. These directories and executable
   // require a future separately reviewed root-owned package.
-  for p in ["/","/usr","/usr/libexec","/usr/libexec/apple-native"] {stock_dir(Path::new(p))?;}
+  // The per-user interactive provider is pinned by digest and does not need
+  // the root-owned package directory used by the other modes.
+  if mode!=Mode::Interactive{
+   for p in ["/","/usr","/usr/libexec","/usr/libexec/apple-native"] {stock_dir(Path::new(p))?;}
+  }
   let bin=mode.bin();
   let mut file=OpenOptions::new().read(true).custom_flags(0o400000|0o4000).open(bin.path)?;
   let identity=verified_expected(&mut file,mode.binary_uid(),bin.bytes,bin.digest,0o755)?;

@@ -3,10 +3,11 @@
 Переключение AirPods между iPhone и Fedora, близкое к тому, как это работает на macOS.
 
 > **In short:** experimental macOS-like AirPods handoff between an iPhone and Fedora/GNOME.
-> Developed and tested on a single setup. No one-step installer yet.
+> Developed and tested on a single setup. AirPods Pro 2 USB-C only.
 
 **Статус: экспериментальный проект.** Проверен на одном компьютере и одной паре наушников.
-Готового установщика для чистой системы пока нет, см. [установку](docs/INSTALL.md).
+Есть установщик `./install.py`, но на другом компьютере его ещё не запускали.
+Перед установкой прочитайте [инструкцию](docs/INSTALL.md): поддерживаются только AirPods Pro 2 USB-C.
 
 <p align="center">
   <img src="docs/screenshots/menu.png" width="330" alt="Меню AirPods в GNOME: заряд, режимы прослушивания, распознавание разговора">
@@ -62,7 +63,8 @@ Fedora 45, GNOME 51, BlueZ 5.88, PipeWire 1.6.12, WirePlumber 0.5.18.
 | `core/` | наблюдатель состояния и D-Bus (Rust) |
 | `wireplumber/` | правило, не пускающее лишние звуки в наушники |
 | `gnome-extension/` | расширение GNOME |
-| `systemd/`, `panel/` | пользовательские службы и кнопка на панели |
+| `systemd/` | пользовательские службы |
+| `install.py` | установка и удаление |
 
 ## Благодарности и лицензия
 
