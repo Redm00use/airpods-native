@@ -1317,27 +1317,28 @@ class Session:
         return False
 
     last_wear = None  # unknown; only a reported 0 means "not worn"
-    linked = False
     lost = None
-    RETRY = (8, 30, 60, 120, 300, 600)
+    RETRY = (8, 30, 60, 120, 300, 600)  # then every five minutes
 
     def keep_connected(self, now, connected):
-        """Link again after a drop, unless the buds were reported out of the ears.
+        """Link after start or a drop, unless the buds were reported out of the ears.
 
         Wear is only known while linked (and not always then), so a drop counts as
         worn unless the last report said otherwise.
         """
         if connected:
-            self.linked, self.lost = True, None
+            self.lost = None
             return False
-        if connected is not False or not self.linked or self.last_wear == 0:
+        if connected is not False or self.last_wear == 0:
             return False
         since, tries = self.lost or (now, 0)
         self.lost = since, tries
-        if tries >= len(self.RETRY) or now-since < self.RETRY[tries] or self.blocked():
+        last = len(self.RETRY)-1
+        due = self.RETRY[tries] if tries <= last else self.RETRY[last]+300*(tries-last)
+        if now-since < due or self.blocked():
             return False
         self.lost = since, tries+1
-        print('AirPods dropped, reconnecting Fedora', flush=True)
+        print('AirPods not linked, connecting Fedora', flush=True)
         self.scan(False)
         self.scan_after = 0
         try:

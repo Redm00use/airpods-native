@@ -625,13 +625,20 @@ class KeepConnected(unittest.TestCase):
     def test_backs_off_after_a_drop_while_worn(self):
         s=m.Session.__new__(m.Session)
         s.blocked=Mock(return_value=False); s.scan=Mock(); s.call=Mock(); s.device='dev'
-        self.assertFalse(s.keep_connected(0, False))  # never linked in this run
         s.keep_connected(1, True)
         for now,expected in ((100,False),(107,False),(108,True),(120,False),(130,True),(160,True)):
             self.assertEqual(s.keep_connected(now, False), expected, now)
         s.keep_connected(161, True); s.last_wear=0
         self.assertFalse(s.keep_connected(300, False))
         self.assertEqual(s.call.call_count,3)
+
+    def test_links_after_a_reboot_and_never_gives_up(self):
+        s=m.Session.__new__(m.Session)
+        s.blocked=Mock(return_value=False); s.scan=Mock(); s.call=Mock(); s.device='dev'
+        tried=[now for now in range(0,1300) if s.keep_connected(now, False)]
+        self.assertEqual(tried,[8,30,60,120,300,600,900,1200])
+        s.blocked.return_value=True
+        self.assertFalse(s.keep_connected(1600, False))  # not during a call
 
 
 class CallLockExpiry(unittest.TestCase):
