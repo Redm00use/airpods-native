@@ -231,6 +231,7 @@ class IntentIntegration(unittest.TestCase):
         s.codec_checked = True
         s.status = Mock(return_value={"managed_provider": {"state": "managed"}})
         s.process = Mock()
+        s.routing.host_time = s.routing.source_time = 10.0
         with patch.object(m.time, "clock_gettime", side_effect=lambda _: self.clock.return_value):
             self.clock.return_value = 10.0
             self.assertTrue(s.tick())

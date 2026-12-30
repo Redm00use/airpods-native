@@ -602,7 +602,8 @@ class HoldFlag(unittest.TestCase):
     def test_only_while_peer_plays_and_user_is_away(self):
         import session as m
         s=m.Session.__new__(m.Session)
-        s.routing=Mock(peer=b'iphone', source=(b'iphone',2))
+        now=m.time.monotonic()
+        s.routing=Mock(peer=b'iphone', source=(b'iphone',2), host_time=now, source_time=now)
         s.bus=Mock(call=Mock(return_value=(20000,)))
         s.phone_busy=False
         with patch.object(m,'local_call',return_value=False), patch.object(m.subprocess,'run') as run:
@@ -619,6 +620,9 @@ class HoldFlag(unittest.TestCase):
             self.assertEqual(run.call_args.args[0],['pw-metadata','0','airpods-native.hold','true'])
             s.routing.source=(b'iphone',0); s.publish_hold()
             self.assertEqual(run.call_args.args[0],['pw-metadata','-d','0','airpods-native.hold'])
+            count=run.call_count  # a link silent for longer than 45 s is not believed
+            s.routing.source=(b'iphone',1); s.routing.host_time=s.routing.source_time=now-60
+            s.publish_hold(); self.assertEqual(run.call_count,count)
 
 
 class KeepConnected(unittest.TestCase):
@@ -644,11 +648,25 @@ class KeepConnected(unittest.TestCase):
 class CallLockExpiry(unittest.TestCase):
     def test_stale_lock_is_released_but_a_reported_call_keeps_it(self):
         s=m.Session.__new__(m.Session)
-        s.routing=Mock(peer=b'iphone', source=(b'iphone',1))
+        s.routing=Mock(peer=b'iphone', source=(b'iphone',1), host_time=200, source_time=200)
         s.phone_busy=True; s.clear_since=None; s.last_advert=(100,(True,6))
         s.expire_call_lock(105); self.assertTrue(s.phone_busy)
         s.expire_call_lock(200); self.assertTrue(s.phone_busy)
         s.routing.source=(b'iphone',2); s.expire_call_lock(200); self.assertFalse(s.phone_busy)
+        s.phone_busy=True; s.routing.source=(b'iphone',1)
+        s.expire_call_lock(246); self.assertFalse(s.phone_busy)  # the link went silent
+
+
+class SoundCacheTest(unittest.TestCase):
+    def test_answers_are_kept_only_while_changes_are_reported(self):
+        with patch.object(m.threading,'Thread'):
+            cache=m.SoundCache()
+        ask=Mock(side_effect=['a','b','c','d'])
+        self.assertEqual([cache.get('k',ask),cache.get('k',ask)],['a','b'])
+        cache.live=True
+        self.assertEqual([cache.get('k',ask),cache.get('k',ask)],['c','c'])
+        cache.clear()
+        self.assertEqual(cache.get('k',ask),'d')
 
 
 class BrowserWear(unittest.TestCase):

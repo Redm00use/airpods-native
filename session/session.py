@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import select
 import signal
+import threading
 import time
 
 from gi.repository import Gio, GLib
@@ -26,8 +27,64 @@ def audio(*args):
     return subprocess.check_output(['pactl', *args], timeout=2, stderr=subprocess.DEVNULL).decode().strip()
 
 
+class SoundCache:
+    """Keep sound server answers until it reports a change.
+
+    Asking several times a second started a process each time and kept the
+    whole sound stack busy. Without a live subscription nothing is cached.
+    """
+    MAX_AGE = 3
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.rows = {}
+        self.epoch = 0
+        self.live = False
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def clear(self):
+        with self.lock:
+            self.epoch += 1
+            self.rows.clear()
+
+    def watch(self):
+        while True:
+            try:
+                child = subprocess.Popen(['pactl', 'subscribe'], stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, text=True, bufsize=1, env={**os.environ, 'LC_ALL': 'C'})
+                self.clear()
+                self.live = True
+                for line in child.stdout:
+                    if ' on client ' not in line:
+                        self.clear()
+                child.wait()
+            except (OSError, ValueError):
+                pass
+            self.live = False
+            self.clear()
+            time.sleep(5)
+
+    def get(self, key, ask):
+        with self.lock:
+            row, epoch = self.rows.get(key), self.epoch
+        if self.live and row and time.monotonic()-row[0] < self.MAX_AGE:
+            return row[1]
+        text = ask()
+        with self.lock:
+            if self.live and epoch == self.epoch:
+                self.rows[key] = time.monotonic(), text
+        return text
+
+
+sound = None
+
+
+def cached(key, ask):
+    return sound.get(key, ask) if sound else ask()
+
+
 def nodes(kind):
-    return json.loads(audio('-f', 'json', 'list', kind))
+    return json.loads(cached(kind, lambda: audio('-f', 'json', 'list', kind)))
 
 
 def stream_owned_by(stream, pid):
@@ -442,8 +499,32 @@ class Session:
         return self.system.call_sync(BLUE, path, iface, method, None, None,
             Gio.DBusCallFlags.NO_AUTO_START, timeout, None).unpack()
 
+    def managed_rows(self):
+        """BlueZ objects except other devices.
+
+        Unpacking every device seen nearby took most of this service's time.
+        """
+        reply = self.system.call_sync(BLUE, '/', 'org.freedesktop.DBus.ObjectManager',
+            'GetManagedObjects', None, None, Gio.DBusCallFlags.NO_AUTO_START, 2000, None)
+        objects = reply.get_child_value(0)
+        rows, skipped = {}, []
+        for i in range(objects.n_children()):
+            entry = objects.get_child_value(i)
+            path = entry.get_child_value(0).get_string()
+            if any(path.startswith(other) for other in skipped):
+                continue
+            faces = entry.get_child_value(1)
+            device = faces.lookup_value(DEVICE, None)
+            if device is not None:
+                address = device.lookup_value('Address', None)
+                if address is None or address.get_string() != self.address:
+                    skipped.append(path+'/')
+                    continue
+            rows[path] = faces.unpack()
+        return rows
+
     def pair(self):
-        rows = self.call('/', 'org.freedesktop.DBus.ObjectManager','GetManagedObjects')[0]
+        rows = self.managed_rows()
         for path, row in rows.items():
             dev = row.get(DEVICE,{})
             adapter = rows.get(dev.get('Adapter'),{}).get(ADAPTER,{})
@@ -963,7 +1044,8 @@ class Session:
     def expire_call_lock(self, now):
         """Adverts are rare: do not wait for one to say a (possibly false) call ended."""
         if (self.phone_busy and (not self.last_advert or now-self.last_advert[0] > 10)
-                and not (self.routing.peer and self.routing.source == (self.routing.peer, 1))):
+                and not (self.routing.peer and self.routing.source == (self.routing.peer, 1)
+                         and self.link_quiet(now) <= 45)):
             self.phone_busy = False
             self.clear_since = None
             print('AirPods call lock expired', flush=True)
@@ -1353,8 +1435,8 @@ class Session:
         The configured default keeps naming the AirPods while they are merely
         disconnected, so only an explicit other choice differs.
         """
-        out = str(subprocess.check_output(['pw-metadata', '0', 'default.configured.audio.sink'],
-                                          timeout=2, text=True))
+        out = cached('configured-sink', lambda: str(subprocess.check_output(
+            ['pw-metadata', '0', 'default.configured.audio.sink'], timeout=2, text=True)))
         return "value:'" in out and ('bluez_output.'+self.tag).lower() not in out.lower()
 
     def takeover(self, now):
@@ -1459,7 +1541,9 @@ class Session:
         source = self.routing.source
         connected = connected and time.monotonic() >= self.resume_until
         peer = self.routing.peer if connected else None
-        playing = bool(peer and source and source[0] == peer and source[1] != 0)
+        # A report from a silent link says nothing about what the phone does now.
+        playing = bool(peer and source and source[0] == peer and source[1] != 0
+                       and self.link_quiet(time.monotonic()) <= 45)
         if playing and source[1] == 1:
             hold = True  # a call keeps the AirPods even while the user is here
         elif playing:
@@ -1480,6 +1564,29 @@ class Session:
             self.held = hold
 
     held = False
+    relinked = None
+
+    def link_quiet(self, now):
+        """Seconds since the AirPods last reported their hosts or audio source."""
+        return now-max(self.routing.host_time, self.routing.source_time)
+
+    def revive_link(self, now):
+        """Reports come every 15 s. When they stop, wear, battery and routing are
+        blind, so open the control session again; Bluetooth audio stays connected."""
+        # A dead link never reports the end of a call, so that flag only holds it back for a while.
+        held = self.blocked()
+        if held and self.link_quiet(now) >= 300:
+            # Only a call on this computer may still hold a link this long silent.
+            held = getattr(self, 'voice', False) or local_call()
+        if (not self.routing.host_time or self.link_quiet(now) < 75 or held
+                or (self.relinked is not None and now-self.relinked < 600)):
+            return False
+        self.relinked = now
+        print('AirPods control link is silent, opening it again', flush=True)
+        subprocess.run(['systemctl', '--user', '--no-block', 'restart',
+                        'airpods-native-observer.service'], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=5, check=True)
+        return True
 
     def hold_tick(self):
         self.publish_hold()
@@ -1569,6 +1676,8 @@ class Session:
                 self.paused = self.previous = None
                 self.idle = Idle()
                 return True
+            if self.revive_link(now):
+                return True
             if self.codec_checked is None and self.prefer_aac():
                 self.codec_checked = True
             self.process(status)
@@ -1590,6 +1699,7 @@ class Session:
 
 
 if __name__=='__main__':
+    sound = SoundCache()
     session = Session()
     GLib.timeout_add(800,session.tick)
     session.held = True  # first check clears a flag left by a killed run
